@@ -84,8 +84,7 @@ class Comic18Site(BaseSite):
             page.get(f'{self.BASE_URL}/')
             for i in range(20):
                 time.sleep(2)
-                title = page.title
-                if 'Just a moment' not in title and '请稍候' not in title and 'challenge' not in title.lower():
+                if self._cf_passed(page):
                     break
 
             cookies = page.cookies()
@@ -143,8 +142,7 @@ class Comic18Site(BaseSite):
             self._browser.get(url)
             for i in range(20):
                 time.sleep(1)
-                title = self._browser.title
-                if 'Just a moment' not in title and '请稍候' not in title and 'challenge' not in title.lower():
+                if self._cf_passed(self._browser):
                     break
 
             html = self._browser.html
@@ -437,11 +435,25 @@ class Comic18Site(BaseSite):
                 'file_size': file_size, 'message': '已存在，跳过', 'skipped': True,
             }
 
-        # 构建图片URL列表
+        # 从HTML中提取 page_arr（图片顺序）和CDN域名
+        page_arr = self._extract_page_arr(html)
+        cdn_base = self._extract_cdn_host(html)
+
+        # 构建图片URL列表（按 page_arr 顺序，而非自然数字顺序）
         image_urls = []
-        for i in range(1, total_pages + 1):
-            img_url = f'{self.CDN_BASE}/media/photos/{album_id}/{i:05d}.webp'
-            image_urls.append(img_url)
+        if page_arr and len(page_arr) == total_pages:
+            for fname in page_arr:
+                img_url = f'{cdn_base}/media/photos/{album_id}/{fname}'
+                image_urls.append(img_url)
+        else:
+            # page_arr 提取失败，回退到自然顺序
+            if page_arr:
+                log('WARNING', f'page_arr 数量({len(page_arr)})与总页数({total_pages})不匹配，使用自然顺序')
+            else:
+                log('WARNING', '未找到 page_arr，使用自然顺序')
+            for i in range(1, total_pages + 1):
+                img_url = f'{cdn_base}/media/photos/{album_id}/{i:05d}.webp'
+                image_urls.append(img_url)
 
         # 下载图片
         temp_chapter_dir = os.path.join(config.TEMP_DIR, safe_title)
@@ -485,6 +497,51 @@ class Comic18Site(BaseSite):
                 'page_count': 0, 'file_size': 0,
                 'message': f'PDF生成异常: {str(e)}',
             }
+
+    @staticmethod
+    def _cf_passed(page):
+        """检查Cloudflare验证是否已通过（同时检查标题和页面内容）"""
+        title = page.title.lower() if page.title else ''
+        # 检查标题
+        for kw in ['just a moment', '请稍候', 'challenge', 'cf-', 'verifying']:
+            if kw in title:
+                return False
+        # 检查页面正文文本（某些CF页面标题不变但内容显示验证中）
+        try:
+            body_text = page.ele('tag:body').text[:200].lower() if page.ele('tag:body') else ''
+        except:
+            body_text = ''
+        for kw in ['安全验证', 'verifying', 'checking your browser', 'ddos', 'cf-browser-verify',
+                    '正在验证', '验证您是', '自动程序', '安全服务防护']:
+            if kw in body_text:
+                return False
+        return True
+
+    @staticmethod
+    def _extract_page_arr(html):
+        """从HTML中提取 page_arr（图片文件名顺序列表）"""
+        import json as _json
+        m = re.search(r'var page_arr\s*=\s*(\[[^\]]+\]);', html)
+        if not m:
+            return None
+        try:
+            return _json.loads(m.group(1))
+        except (_json.JSONDecodeError, ValueError):
+            return None
+
+    @staticmethod
+    def _extract_cdn_host(html):
+        """从HTML中提取CDN域名"""
+        # 优先从 cdnImgHost 提取
+        m = re.search(r"cdnImgHost['\"]?\s*:\s*['\"]([^'\"]+)['\"]", html)
+        if m:
+            return m.group(1)
+        # 回退: 从 data-original 提取
+        m = re.search(r'data-original="(https://[^"]+?/media/photos/\d+/\d+\.webp)"', html)
+        if m:
+            return re.match(r'(https://[^/]+)', m.group(1)).group(1)
+        # 最后回退到默认CDN
+        return 'https://cdn-msp3.18comic.vip'
 
     @staticmethod
     def _extract_manga_name(soup, chapter_title):
