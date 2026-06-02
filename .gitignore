@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+*.spec
+*.exe
+
+# 输出文件
+output/
+temp/
+logs/
+
+# 临时测试脚本
+test_*.py
+debug_*.py
+analyze_*.py
+fetch_runtime.py
+browser_test.py
+deep_analyze*.py
+
+# IDE
+.vscode/
+.idea/
+
+# 系统文件
+Thumbs.db
+.DS_Store
