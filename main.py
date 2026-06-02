@@ -32,21 +32,53 @@ def is_url(text):
 
 
 def search_all_sites(keyword):
-    """在所有支持搜索的站点中搜索漫画"""
+    """在所有支持搜索的站点中搜索漫画，收集候选列表让用户选择"""
     from src.sites.dzmanga import DzMangaSite
     from src.sites.wujinhtbk import WuJinSite
 
-    results = []
+    # 收集所有候选
+    candidates = []  # [(site, catalog_url, title, match_type, site_name)]
     for site_cls in [DzMangaSite, WuJinSite]:
         try:
             site = site_cls()
             log('INFO', f'在 {site_cls.__name__} 中搜索 "{keyword}"...')
-            result = site.search(keyword)
-            if result.get('found') or result.get('success'):
-                results.append((site, result))
+            site_candidates = site.search_candidates(keyword)
+            for c in site_candidates:
+                candidates.append((site, c['url'], c['title'], c['match_type'], site_cls.__name__))
         except Exception as e:
             log('WARNING', f'{site_cls.__name__} 搜索失败: {str(e)}')
-    return results
+
+    if not candidates:
+        return None
+
+    # 按匹配优先级排序: exact > all_words > starts_with > contains
+    match_order = {'exact': 0, 'all_words': 1, 'starts_with': 2, 'contains': 3}
+    candidates.sort(key=lambda c: match_order.get(c[3], 99))
+
+    # 如果只有一个候选，直接返回
+    if len(candidates) == 1:
+        site, url, title, _, site_name = candidates[0]
+        log('SUCCESS', f'找到: {title} ({site_name})')
+        return site, url
+
+    # 多个候选，让用户选择
+    log('INFO', f'找到 {len(candidates)} 个匹配结果:')
+    for i, (site, url, title, match_type, site_name) in enumerate(candidates, 1):
+        match_label = {'exact': '精确匹配', 'all_words': '关键词全匹配', 'starts_with': '前缀匹配', 'contains': '模糊匹配'}.get(match_type, '')
+        log('INFO', f'  [{i}] {title} ({site_name}, {match_label})')
+
+    try:
+        choice = input('请选择编号 (默认1): ').strip()
+        idx = int(choice) if choice else 1
+        if idx < 1 or idx > len(candidates):
+            log('ERROR', f'无效选择: {idx}')
+            return None
+    except (ValueError, EOFError):
+        idx = 1
+
+    site, url, title, _, site_name = candidates[idx - 1]
+    log('INFO', f'已选择: {title} ({site_name})')
+    return site, url
 
 
 def main():
@@ -91,13 +123,14 @@ def main():
         result = site.download(user_input)
     else:
         log('INFO', f'搜索模式: "{user_input}"')
-        search_results = search_all_sites(user_input)
+        search_result = search_all_sites(user_input)
 
-        if not search_results:
+        if not search_result:
             log('ERROR', f'在所有站点中均未找到 "{user_input}"')
             return
 
-        site, result = search_results[0]
+        site, catalog_url = search_result
+        result = site.download(catalog_url)
 
     log('INFO', '=' * 60)
     if result['success']:

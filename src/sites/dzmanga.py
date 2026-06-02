@@ -75,10 +75,9 @@ class DzMangaSite(BaseSite):
 
     def search(self, keyword, output_dir=None):
         output_dir = output_dir or config.OUTPUT_DIR
-        log('INFO', f'搜索漫画: {keyword}')
+        candidates = self.search_candidates(keyword)
 
-        results = self._search_manga(keyword)
-        if not results:
+        if not candidates:
             return {
                 'success': False, 'title': keyword, 'output_path': '',
                 'page_count': 0, 'file_size': 0,
@@ -86,14 +85,62 @@ class DzMangaSite(BaseSite):
                 'found': False,
             }
 
-        exact = [r for r in results if r['title'].lower() == keyword.lower()]
-        target = exact[0] if exact else results[0]
-
-        log('SUCCESS', f'找到漫画: {target["title"]} (共 {len(results)} 个匹配)')
-        catalog_url = f'{self.CATALOG_BASE}/comic/{target["slug"]}'  # 不带尾部斜杠，否则 404
+        target = candidates[0]
+        log('SUCCESS', f'找到漫画: {target["title"]} (共 {len(candidates)} 个匹配)')
+        catalog_url = f'{self.CATALOG_BASE}/comic/{target["slug"]}'
         result = self.download(catalog_url, output_dir)
         result['found'] = True
         return result
+
+    def search_candidates(self, keyword):
+        """搜索漫画，返回按匹配优先级排序的候选列表
+
+        Returns:
+            list: [{'title': str, 'slug': str, 'url': str, 'match_type': str}]
+                  match_type: exact / all_words / starts_with / contains
+        """
+        raw_results = self._search_manga(keyword)
+        if not raw_results:
+            return []
+
+        kw_lower = keyword.lower()
+        kw_words = set(kw_lower.split())
+
+        candidates = []
+        for r in raw_results:
+            title_lower = r['title'].lower()
+            title_words = set(title_lower.split())
+
+            if title_lower == kw_lower:
+                match_type = 'exact'
+            elif kw_words and kw_words.issubset(title_words):
+                match_type = 'all_words'
+            elif title_lower.startswith(kw_lower):
+                match_type = 'starts_with'
+            else:
+                match_type = 'contains'
+
+            candidates.append({
+                'title': r['title'],
+                'slug': r['slug'],
+                'url': f'{self.CATALOG_BASE}/comic/{r["slug"]}',
+                'match_type': match_type,
+            })
+
+        # 按优先级排序
+        match_order = {'exact': 0, 'all_words': 1, 'starts_with': 2, 'contains': 3}
+        candidates.sort(key=lambda c: match_order.get(c['match_type'], 99))
+
+        # 只保留精确/全词匹配；如果没有则保留前缀匹配；都没有才保留模糊匹配
+        exact_or_all = [c for c in candidates if c['match_type'] in ('exact', 'all_words')]
+        starts = [c for c in candidates if c['match_type'] == 'starts_with']
+        fuzzy = [c for c in candidates if c['match_type'] == 'contains']
+
+        if exact_or_all:
+            return exact_or_all
+        if starts:
+            return starts[:5]
+        return fuzzy[:5]
 
     def _search_manga(self, keyword):
         """搜索漫画 — 使用 baozimh.com 搜索（twmanga.com 搜索不可用）

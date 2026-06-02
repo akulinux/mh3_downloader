@@ -195,46 +195,78 @@ class WuJinSite(BaseSite):
     def search(self, keyword, output_dir=None):
         """按关键词搜索漫画并下载"""
         output_dir = output_dir or config.OUTPUT_DIR
-        log('INFO', f'搜索漫画: {keyword}')
+        candidates = self.search_candidates(keyword)
 
-        manga_list = self._fetch_manga_list()
-        if not manga_list:
-            return {
-                'success': False, 'title': keyword, 'output_path': '',
-                'page_count': 0, 'file_size': 0,
-                'message': '无法获取漫画列表',
-            }
-
-        matches = [(nid, title) for nid, title in manga_list.items()
-                   if keyword.lower() in title.lower()]
-
-        if not matches:
+        if not candidates:
             log('INFO', f'未找到匹配 "{keyword}" 的漫画')
-            log('INFO', f'当前共有 {len(manga_list)} 部漫画可供搜索')
-            log('INFO', '部分漫画列表:')
-            for nid, title in list(manga_list.items())[:20]:
-                log('INFO', f'  - {title}')
             return {
                 'success': False, 'title': keyword, 'output_path': '',
                 'page_count': 0, 'file_size': 0,
-                'message': f'未找到匹配的漫画 (共 {len(manga_list)} 部可搜)',
+                'message': '未找到匹配的漫画',
                 'found': False,
             }
 
-        exact = [(nid, title) for nid, title in matches if title.lower() == keyword.lower()]
-        target = exact[0] if exact else matches[0]
+        target = candidates[0]
+        log('SUCCESS', f'找到漫画: {target["title"]} (共 {len(candidates)} 个匹配)')
+        if len(candidates) > 1:
+            for c in candidates:
+                marker = ' ← 选中' if c == target else ''
+                log('INFO', f'  - {c["title"]} ({c["match_type"]}){marker}')
 
-        nid, title = target
-        catalog_url = f'https://wujinhtbk.top/?novel{nid}/'
-        log('SUCCESS', f'找到漫画: {title} (共 {len(matches)} 个匹配)')
-        if len(matches) > 1:
-            for nid2, title2 in matches:
-                marker = ' ← 选中' if (nid2, title2) == target else ''
-                log('INFO', f'  - {title2} (novel{nid2}){marker}')
-
-        result = self.download(catalog_url, output_dir)
+        result = self.download(target['url'], output_dir)
         result['found'] = True
         return result
+
+    def search_candidates(self, keyword):
+        """搜索漫画，返回按匹配优先级排序的候选列表
+
+        Returns:
+            list: [{'title': str, 'url': str, 'match_type': str}]
+                  match_type: exact / all_words / starts_with / contains
+        """
+        manga_list = self._fetch_manga_list()
+        if not manga_list:
+            return []
+
+        kw_lower = keyword.lower()
+        kw_words = set(kw_lower.split())
+
+        candidates = []
+        for nid, title in manga_list.items():
+            title_lower = title.lower()
+            title_words = set(title_lower.split())
+
+            if title_lower == kw_lower:
+                match_type = 'exact'
+            elif kw_words and kw_words.issubset(title_words):
+                match_type = 'all_words'
+            elif title_lower.startswith(kw_lower):
+                match_type = 'starts_with'
+            elif kw_lower in title_lower:
+                match_type = 'contains'
+            else:
+                continue  # 不匹配，跳过
+
+            candidates.append({
+                'title': title,
+                'url': f'https://wujinhtbk.top/?novel{nid}/',
+                'match_type': match_type,
+            })
+
+        # 按优先级排序
+        match_order = {'exact': 0, 'all_words': 1, 'starts_with': 2, 'contains': 3}
+        candidates.sort(key=lambda c: match_order.get(c['match_type'], 99))
+
+        # 只保留精确/全词匹配；如果没有则保留前缀匹配；都没有才保留模糊匹配
+        exact_or_all = [c for c in candidates if c['match_type'] in ('exact', 'all_words')]
+        starts = [c for c in candidates if c['match_type'] == 'starts_with']
+        fuzzy = [c for c in candidates if c['match_type'] == 'contains']
+
+        if exact_or_all:
+            return exact_or_all
+        if starts:
+            return starts[:5]
+        return fuzzy[:5]
 
     def _fetch_manga_list(self):
         """从首页获取所有漫画列表"""
