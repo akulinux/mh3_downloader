@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-漫画下载器 - 主程序入口
+漫画下载器 - 统一入口
+根据URL自动识别网站类型，路由到对应适配器
 """
 
 import sys
@@ -20,103 +21,94 @@ if sys.platform == 'win32':
     except:
         pass
 
-from src.utils import log, sanitize_filename, ensure_dir
-from src.parser import ComicParser
-from src.downloader import ImageDownloader
-from src.pdf_generator import PDFGenerator
+from src.utils import log
+from src.sites.base import get_site_for_url, list_supported_sites
 import config
+
+
+def is_url(text):
+    """判断输入是否为URL"""
+    return text.startswith('http://') or text.startswith('https://')
+
+
+def search_all_sites(keyword):
+    """在所有支持搜索的站点中搜索漫画"""
+    from src.sites.dzmanga import DzMangaSite
+
+    results = []
+    for site_cls in [DzMangaSite]:
+        try:
+            site = site_cls()
+            log('INFO', f'在 {site_cls.__name__} 中搜索 "{keyword}"...')
+            result = site.search(keyword)
+            if result.get('found') or result.get('success'):
+                results.append((site, result))
+        except Exception as e:
+            log('WARNING', f'{site_cls.__name__} 搜索失败: {str(e)}')
+    return results
 
 
 def main():
     """主函数"""
     log('INFO', '=' * 60)
-    log('INFO', '漫画下载器 v0.5')
+    log('INFO', '漫画下载器 v1.0')
     log('INFO', '=' * 60)
 
-    # 获取用户输入
-    if len(sys.argv) > 1:
-        url = sys.argv[1]
-    else:
-        log('INFO', '请输入漫画章节URL:')
-        log('INFO', '示例: https://cn.dzmanga.com/comic/chapter/yirenzhixia-dongmantang/0_800.html')
-        url = input('>> ').strip()
+    sites = list_supported_sites()
+    log('INFO', f'已支持 {len(sites)} 个网站:')
+    for name, keywords in sites:
+        log('INFO', f'  - {name}: {", ".join(keywords)}')
 
-    if not url:
-        log('ERROR', 'URL不能为空')
+    if len(sys.argv) > 1:
+        user_input = sys.argv[1]
+    else:
+        log('INFO', '请输入URL或漫画名:')
+        log('INFO', '  整部下载: https://cn.dzmanga.com/comic/yirenzhixia-dongmantang')
+        log('INFO', '  单话下载: https://cn.dzmanga.com/comic/chapter/yirenzhixia-dongmantang/0_800.html')
+        log('INFO', '  搜索下载: 一人之下')
+        user_input = input('>> ').strip()
+
+    if not user_input:
+        log('ERROR', '输入不能为空')
         return
 
-    log('INFO', f'开始下载: {url}')
+    log('INFO', f'输入: {user_input}')
 
-    # 初始化模块
-    parser = ComicParser({
-        'DEFAULT_HEADERS': config.DEFAULT_HEADERS,
-        'REQUEST_TIMEOUT': config.REQUEST_TIMEOUT,
-        'REQUEST_DELAY': config.REQUEST_DELAY,
-    })
-
-    downloader = ImageDownloader({
-        'IMAGE_HEADERS': dict(config.IMAGE_HEADERS),
-        'REQUEST_TIMEOUT': config.REQUEST_TIMEOUT,
-        'REQUEST_DELAY': config.REQUEST_DELAY,
-        'MAX_RETRIES': config.MAX_RETRIES,
-        'RETRY_DELAY': config.RETRY_DELAY,
-        'LAST_URL': url,
-    })
-
-    pdf_generator = PDFGenerator(config.OUTPUT_DIR)
-
-    try:
-        # 解析页面
-        parse_result = parser.parse_chapter(url)
-        if not parse_result['success'] or not parse_result['image_urls']:
-            log('ERROR', '解析页面失败')
+    if is_url(user_input):
+        site = get_site_for_url(user_input)
+        if not site:
+            log('ERROR', f'暂不支持该网站: {user_input}')
             return
 
-        chapter_title = parse_result['title']
-        image_urls = parse_result['image_urls']
-        log('SUCCESS', f'解析成功: {chapter_title} ({len(image_urls)}张)')
+        log('INFO', f'使用适配器: {site.__class__.__name__}')
+        url_type = site.detect_url_type(user_input)
+        if url_type == 'catalog':
+            log('INFO', 'URL类型: 目录页（整部下载）')
+        elif url_type == 'chapter':
+            log('INFO', 'URL类型: 章节页（单话下载）')
 
-        # 下载图片
-        safe_title = sanitize_filename(chapter_title)
-        temp_chapter_dir = os.path.join(config.TEMP_DIR, safe_title)
-        ensure_dir(temp_chapter_dir)
+        result = site.download(user_input)
+    else:
+        log('INFO', f'搜索模式: "{user_input}"')
+        search_results = search_all_sites(user_input)
 
-        downloaded_paths = downloader.download_images(image_urls, temp_chapter_dir, chapter_title)
-        if not downloaded_paths:
-            log('ERROR', '图片下载失败')
+        if not search_results:
+            log('ERROR', f'在所有站点中均未找到 "{user_input}"')
             return
 
-        # 生成PDF
-        pdf_filename = f"{safe_title}.pdf"
-        success = pdf_generator.create_pdf(downloaded_paths, pdf_filename)
+        site, result = search_results[0]
 
-        if success:
-            pdf_path = os.path.join(config.OUTPUT_DIR, pdf_filename)
-            file_size = os.path.getsize(pdf_path)
-            # 清理临时文件
-            try:
-                for p in downloaded_paths:
-                    if os.path.exists(p):
-                        os.remove(p)
-                if os.path.exists(temp_chapter_dir) and not os.listdir(temp_chapter_dir):
-                    os.rmdir(temp_chapter_dir)
-            except:
-                pass
-            log('SUCCESS', f'下载成功! PDF: {pdf_path} ({file_size/1024/1024:.2f} MB)')
-        else:
-            log('ERROR', 'PDF生成失败')
-
-    except Exception as e:
-        log('ERROR', f'程序异常: {str(e)}')
-    finally:
-        try:
-            parser.close()
-        except:
-            pass
-        try:
-            downloader.close()
-        except:
-            pass
+    log('INFO', '=' * 60)
+    if result['success']:
+        log('SUCCESS', f'下载成功: {result["title"]}')
+        log('SUCCESS', f'输出路径: {result["output_path"]}')
+        log('SUCCESS', f'内容数量: {result["page_count"]}')
+        if result['file_size']:
+            size_mb = result['file_size'] / 1024 / 1024
+            log('SUCCESS', f'文件大小: {size_mb:.2f} MB')
+    else:
+        log('ERROR', f'下载失败: {result.get("message", "未知错误")}')
+    log('INFO', '=' * 60)
 
 
 if __name__ == '__main__':
