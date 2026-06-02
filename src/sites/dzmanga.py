@@ -30,7 +30,11 @@ import config
 class DzMangaSite(BaseSite):
     """cn.dzmanga.com 漫画网站适配器"""
 
-    SITE_KEYWORDS = ['dzmanga.com', 'bzcdn.net']
+    SITE_KEYWORDS = ['dzmanga.com', 'bzcdn.net', 'twmanga.com', 'baozimh.com']
+
+    # 章节页域名（twmanga）和目录页域名（baozimh）不同
+    CHAPTER_BASE = 'https://www.twmanga.com'
+    CATALOG_BASE = 'https://www.baozimh.com'
 
     def __init__(self):
         self.session = requests.Session()
@@ -86,14 +90,18 @@ class DzMangaSite(BaseSite):
         target = exact[0] if exact else results[0]
 
         log('SUCCESS', f'找到漫画: {target["title"]} (共 {len(results)} 个匹配)')
-        catalog_url = f'https://cn.dzmanga.com/comic/{target["slug"]}'
+        catalog_url = f'{self.CATALOG_BASE}/comic/{target["slug"]}'  # 不带尾部斜杠，否则 404
         result = self.download(catalog_url, output_dir)
         result['found'] = True
         return result
 
     def _search_manga(self, keyword):
-        """搜索漫画"""
-        url = f'https://cn.dzmanga.com/search?q={requests.utils.quote(keyword)}'
+        """搜索漫画 — 使用 baozimh.com 搜索（twmanga.com 搜索不可用）
+
+        Returns:
+            list: [{'title': str, 'slug': str}]
+        """
+        url = f'{self.CATALOG_BASE}/search?q={requests.utils.quote(keyword)}'
 
         try:
             resp = self.session.get(url, timeout=30)
@@ -129,7 +137,7 @@ class DzMangaSite(BaseSite):
             if catalog_url.endswith('/'):
                 catalog_url = catalog_url.rstrip('/')
             headers = dict(self.session.headers)
-            headers['Referer'] = 'https://cn.dzmanga.com/'
+            headers['Referer'] = f'{self.CATALOG_BASE}/'
             resp = self.session.get(catalog_url, headers=headers, timeout=30)
             resp.encoding = 'utf-8'
             soup = BeautifulSoup(resp.text, 'html.parser')
@@ -159,7 +167,7 @@ class DzMangaSite(BaseSite):
             m = re.search(r'page_direct\?.*?comic_id=([^&]+)&section_slot=(\d+)&chapter_slot=(\d+)', href)
             if m:
                 slug, section, chapter = m.group(1), m.group(2), m.group(3)
-                ch_url = f'https://cn.dzmanga.com/comic/chapter/{slug}/{section}_{chapter}.html'
+                ch_url = f'{self.CHAPTER_BASE}/comic/chapter/{slug}/{section}_{chapter}.html'
                 ch_title = a.get_text(strip=True)
                 if ch_url not in seen and ch_title and ch_title != '收藏':
                     seen.add(ch_url)
@@ -167,11 +175,11 @@ class DzMangaSite(BaseSite):
             elif '/chapter/' in href:
                 ch_title = a.get_text(strip=True)
                 if href.startswith('http'):
-                    ch_url = href
+                    ch_url = re.sub(r'https?://[^/]+', self.CHAPTER_BASE, href)
                 elif href.startswith('/'):
-                    ch_url = f'https://cn.dzmanga.com{href}'
+                    ch_url = f'{self.CHAPTER_BASE}{href}'
                 else:
-                    ch_url = f'https://cn.dzmanga.com/{href}'
+                    ch_url = f'{self.CHAPTER_BASE}/{href}'
                 if ch_url not in seen:
                     seen.add(ch_url)
                     chapters.append((ch_title, ch_url))

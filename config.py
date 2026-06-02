@@ -47,7 +47,7 @@ IMAGE_HEADERS = {
     'User-Agent': USER_AGENTS[0],
     'Accept': 'image/webp,image/apng,image/*,*/*;q=0.8',
     'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-    'Referer': 'https://cn.dzmanga.com/',
+    'Referer': 'https://www.twmanga.com/',
 }
 
 # 支持的图片格式

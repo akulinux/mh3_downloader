@@ -68,7 +68,7 @@ class ImageDownloader:
         try:
             headers = get_headers(
                 self.config['IMAGE_HEADERS'],
-                Referer=self.config.get('LAST_URL', 'https://cn.dzmanga.com/')
+                Referer=self.config.get('LAST_URL', 'https://www.twmanga.com/')
             )
             
             response = self.session.get(
@@ -115,7 +115,7 @@ class ImageDownloader:
             status_code = exception.response.status_code if hasattr(exception, 'response') else None
             if status_code == 403:
                 log('DEBUG', '检测到403，尝试更新Referer...')
-                self.config['IMAGE_HEADERS']['Referer'] = 'https://cn.dzmanga.com/comic/'
+                self.config['IMAGE_HEADERS']['Referer'] = 'https://www.twmanga.com/comic/'
             elif status_code == 404:
                 log('DEBUG', '检测到404，尝试修正URL...')
                 url = self._try_fix_url(url)
