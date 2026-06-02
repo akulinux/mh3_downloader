@@ -84,7 +84,7 @@ def search_all_sites(keyword):
 def main():
     """主函数"""
     log('INFO', '=' * 60)
-    log('INFO', '漫画下载器 v1.4')
+    log('INFO', '漫画下载器 v1.5')
     log('INFO', '=' * 60)
 
     sites = list_supported_sites()
