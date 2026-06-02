@@ -34,9 +34,10 @@ def is_url(text):
 def search_all_sites(keyword):
     """在所有支持搜索的站点中搜索漫画"""
     from src.sites.dzmanga import DzMangaSite
+    from src.sites.wujinhtbk import WuJinSite
 
     results = []
-    for site_cls in [DzMangaSite]:
+    for site_cls in [DzMangaSite, WuJinSite]:
         try:
             site = site_cls()
             log('INFO', f'在 {site_cls.__name__} 中搜索 "{keyword}"...')
@@ -51,7 +52,7 @@ def search_all_sites(keyword):
 def main():
     """主函数"""
     log('INFO', '=' * 60)
-    log('INFO', '漫画下载器 v1.0')
+    log('INFO', '漫画下载器 v1.4')
     log('INFO', '=' * 60)
 
     sites = list_supported_sites()
