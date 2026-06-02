@@ -25,6 +25,9 @@ deep_analyze*.py
 .vscode/
 .idea/
 
+# 备份目录
+_backup/
+
 # 系统文件
 Thumbs.db
 .DS_Store
