@@ -245,7 +245,7 @@ class DzMangaSite(BaseSite):
                 }
 
             chapter_title = parse_result['title']
-            image_urls = parse_result['image_urls']
+            image_urls = self._clean_image_urls(parse_result['image_urls'])
             log('SUCCESS', f'解析成功: {chapter_title} ({len(image_urls)}张)')
 
             if not manga_name:
@@ -330,3 +330,21 @@ class DzMangaSite(BaseSite):
             if len(parts) >= 2:
                 return parts[1].strip()
         return None
+
+    @staticmethod
+    def _clean_image_urls(urls):
+        """清洗图片URL：替换CDN域名去水印，修正路径
+
+        包子漫画CDN规则：
+        - bzcdn.net: 偶数页返回带水印低分辨率(800px宽)
+        - baozicdn.com: 所有图片无水印高清(1200px宽)
+        - 图片路径必须为 /scomic/，/comic/ 路径返回404
+        """
+        cleaned = []
+        for url in urls:
+            # 替换CDN域名: bzcdn.net → baozicdn.com
+            url = re.sub(r'([cs]\d+\.)bzcdn\.net', r'\1baozicdn.com', url)
+            # 修正路径: /comic/ → /scomic/
+            url = url.replace('/comic/', '/scomic/')
+            cleaned.append(url)
+        return cleaned

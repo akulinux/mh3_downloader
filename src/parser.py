@@ -147,15 +147,26 @@ class ComicParser:
         return unique_urls
     
     def _is_valid_image_url(self, url):
-        """检查是否为有效的图片URL"""
+        """检查是否为有效的漫画图片URL"""
         if not url:
             return False
-        invalid_keywords = ['loading', 'placeholder', 'default', 'avatar', 'logo']
-        for keyword in invalid_keywords:
-            if keyword in url.lower():
-                return False
-        image_extensions = ['.jpg', '.jpeg', '.png', '.webp', '.gif']
         url_lower = url.lower()
+        # 排除非漫画内容：推荐封面、图标、占位图等
+        invalid_keywords = [
+            'loading', 'placeholder', 'default', 'avatar', 'logo',
+            '/cover/', '/favicon', '/icon', '/banner', '/ads',
+            'static-tw.baozimh.com/cover',  # 包子漫画推荐封面
+            'apple-icon', 'android-icon',
+        ]
+        for keyword in invalid_keywords:
+            if keyword in url_lower:
+                return False
+        # 漫画内容图片应来自CDN域名
+        valid_cdn_patterns = ['bzcdn', 'baozicdn', '/scomic/', '/comic/']
+        if any(p in url_lower for p in valid_cdn_patterns):
+            return True
+        # 其他图片需要包含图片扩展名
+        image_extensions = ['.jpg', '.jpeg', '.png', '.webp', '.gif']
         for ext in image_extensions:
             if ext in url_lower:
                 return True
