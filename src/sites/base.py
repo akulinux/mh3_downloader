@@ -65,6 +65,7 @@ def _ensure_registry():
     if not _REGISTRY_LOADED:
         _REGISTRY_LOADED = True
         from src.sites.dzmanga import DzMangaSite
+        from src.sites.wujinhtbk import WuJinSite
 
 
 def get_site_for_url(url):
