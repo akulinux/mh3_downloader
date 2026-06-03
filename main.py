@@ -92,7 +92,7 @@ def search_all_sites(keyword):
 
 def print_banner():
     log('INFO', '=' * 60)
-    log('INFO', '漫画下载器 v4.12')
+    log('INFO', '漫画下载器 v4.13')
     log('INFO', '=' * 60)
     sites = list_supported_sites()
     log('INFO', f'已支持 {len(sites)} 个网站:')
@@ -129,6 +129,10 @@ def build_parser():
                         help='禁用反扰乱（18comic）')
     parser.add_argument('--no-cdn-fallback', action='store_true',
                         help='禁用CDN域名自动切换')
+    parser.add_argument('--headless', action='store_true',
+                        help='无头模式（不弹出浏览器窗口）')
+    parser.add_argument('--no-cookie-persist', action='store_true',
+                        help='禁用Cookie持久化（每次都重新打开浏览器）')
     parser.add_argument('--list', action='store_true',
                         help='列出所有支持的网站后退出')
     return parser
@@ -148,6 +152,11 @@ def apply_args(args):
         config.DESCRAMBLE_ENABLED = False
     if args.no_cdn_fallback:
         config.CDN_FALLBACK = False
+    if args.headless:
+        config.BROWSER_VISIBLE = False
+        config.BROWSER_HEADLESS = True
+    if args.no_cookie_persist:
+        config.COOKIE_PERSIST = False
 
 
 def main():

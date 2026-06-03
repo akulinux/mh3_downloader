@@ -53,8 +53,14 @@ comic18:
   # Cloudflare 验证最大等待时间(秒)
   cf_timeout: 60
 
-  # 浏览器是否可见（true=可见更稳定过CF，false=无头省资源但可能被拦截）
-  browser_visible: true
+  # 浏览器可见模式 (false=屏幕外模式，用户看不到窗口；true=可见窗口)
+  browser_visible: false
+
+  # 真正的无头模式 (true=无头，可能被CF拦截；false=屏幕外模式)
+  browser_headless: false
+
+  # Cookie持久化：备份cookie到磁盘（CF实际绑定浏览器指纹，复用的概率低）
+  cookie_persist: true
 
   # 反扰乱：是否启用 descramble
   descramble: true

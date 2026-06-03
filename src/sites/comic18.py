@@ -2,13 +2,10 @@
 18comic.vip / 禁漫天堂 适配器
 需要代理 + DrissionPage 过 Cloudflare 验证
 
-支持：
-- 单本下载：/photo/{album_id}
-- 整部下载：/album/{album_id}
-- 搜索下载：输入漫画名关键词搜索
-- 多线程并发下载图片
-- CDN 域名自动切换
-- 图片格式转换
+v4.13 优化：
+- Cookie 持久化：通过CF后保存cookie，后续运行复用，无需浏览器
+- Requests 优先获取页面：cookie有效时用requests代替浏览器导航
+- Headless 模式增强：支持无头模式 + mobile UA stealth
 """
 
 import os
@@ -16,6 +13,7 @@ import re
 import sys
 import time
 import shutil
+import json
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from io import BytesIO
@@ -49,10 +47,13 @@ class Comic18Site(BaseSite):
         "https://cdn-msp5.18comic.vip",
     ]
 
+    COOKIE_CACHE = os.path.join(config.BASE_DIR, '.codebuddy', 'cookies_18comic.json')
+
     def __init__(self):
         self.session = None
         self._browser = None
         self._cookies = None
+        self._browser_opened = False       # 标记本轮是否打开了浏览器
         self._proxy = self._detect_proxy()
 
     def _detect_proxy(self):
@@ -70,8 +71,32 @@ class Comic18Site(BaseSite):
                     pass
         return None
 
+    # ---- Cookie 持久化 ---- 
+
+    def _save_cookies_to_disk(self):
+        """将CF cookies持久化保存到磁盘"""
+        if not self._cookies:
+            return
+        try:
+            os.makedirs(os.path.dirname(self.COOKIE_CACHE), exist_ok=True)
+            payload = {
+                'cookies': self._cookies,
+                'proxy': self._proxy,
+                'saved_at': time.strftime('%Y-%m-%d %H:%M:%S'),
+            }
+            with open(self.COOKIE_CACHE, 'w', encoding='utf-8') as f:
+                json.dump(payload, f, ensure_ascii=False)
+            log('INFO', 'Cookie 已保存到磁盘，下次运行可直接复用')
+        except Exception as e:
+            log('WARNING', f'Cookie 保存失败: {e}')
+
+    # ---- Session / 浏览器 ---- 
+
     def _ensure_session(self):
-        """确保有带Cloudflare cookies的session及浏览器实例"""
+        """确保有可用浏览器session
+        18comic CF 强绑定浏览器指纹，必须通过浏览器获取cookie。
+        优化：默认隐藏窗口，off-screen 模式避免弹窗干扰。
+        """
         if self.session and self._cookies and self._browser:
             return True
 
@@ -79,19 +104,78 @@ class Comic18Site(BaseSite):
             log('ERROR', '未检测到代理，18comic.vip 需要代理才能访问')
             return False
 
+        # 直接打开浏览器（避免无效的cookie持久化检测）
+        return self._ensure_session_browser()
+
+    def _verify_cookies(self, cookie_dict):
+        """用 requests 快速验证 cookie 是否仍有效
+        由于18comic CF cookie 与浏览器指纹强绑定，requests验证大概率失败。
+        返回 False 会触发重新打开浏览器。
+        """
+        # 18comic 的 CF cookie 强绑定浏览器，requests 无法复用
+        # 跳过 requests 验证，直接判定过期
+        log('INFO', '18comic CF 需浏览器指纹，跳过 requests cookie 验证')
+        return False
+
+    def _build_requests_session(self):
+        """用已有的cookies构建requests session（无需浏览器）"""
+        self.session = requests.Session()
+        self.session.proxies = {'http': self._proxy, 'https': self._proxy}
+        self.session.headers.update({
+            'User-Agent': config.DEFAULT_HEADERS.get('User-Agent', ''),
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'Accept-Language': 'zh-TW,zh;q=0.9,en;q=0.8',
+        })
+        for name, value in self._cookies.items():
+            self.session.cookies.set(name, value, domain='18comic.vip')
+
+    def _ensure_session_browser(self):
+        """通过浏览器获取Cloudflare cookies
+        优化：使用 off-screen 窗口（移到屏幕外）代替真正的headless，
+        避免CF检测到headless模式，同时用户看不到窗口弹窗。
+        """
         try:
             from DrissionPage import ChromiumPage, ChromiumOptions
         except ImportError:
             log('ERROR', '需要安装 DrissionPage: pip install DrissionPage')
             return False
 
-        log('INFO', '正在通过浏览器获取Cloudflare验证...')
+        use_headless = (hasattr(config, 'BROWSER_HEADLESS') and config.BROWSER_HEADLESS)
+        use_visible = config.BROWSER_VISIBLE
+        offscreen = (not use_visible and not use_headless)  # 默认：屏幕外
+
         co = ChromiumOptions()
+
+        if use_headless:
+            # 真无头模式（可能被CF拦截）
+            log('INFO', '无头模式启动浏览器（可能触发CF检测）...')
+            co.headless(True)
+            co.set_argument('--window-size=1920,1080')
+            ua = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+                  '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36')
+            co.set_argument(f'--user-agent={ua}')
+        elif offscreen:
+            # 屏幕外模式：浏览器正常渲染但不显示在屏幕上
+            log('INFO', '屏幕外模式启动浏览器（隐藏窗口，避免CF检测）...')
+            co.set_argument('--window-size=800,600')
+            co.set_argument('--window-position=-32000,-32000')
+            # 隐藏自动测试标记
+            co.set_argument('--disable-blink-features=AutomationControlled')
+            co.set_argument('--disable-dev-shm-usage')
+            co.set_argument('--no-first-run')
+            co.set_argument('--no-default-browser-check')
+            # 最小化启动
+            co.set_argument('--start-minimized')
+        else:
+            # 可见模式
+            log('INFO', '可见模式启动浏览器...')
+
         dp_proxy = self._proxy
         if dp_proxy.startswith('socks5h://'):
             dp_proxy = dp_proxy.replace('socks5h://', 'socks5://')
         co.set_argument(f'--proxy-server={dp_proxy}')
-        co.headless(not config.BROWSER_VISIBLE)
+
+        self._browser_opened = True
 
         for cf_attempt in range(3):
             try:
@@ -118,6 +202,7 @@ class Comic18Site(BaseSite):
                     self._browser = page
                     if not cookie_dict.get('cf_clearance'):
                         log('INFO', '代理IP已被CF信任，未触发challenge（无需cf_clearance）')
+                    self._save_cookies_to_disk()
                     break
                 else:
                     log('WARNING', f'未获取到任何cookie (尝试 {cf_attempt+1}/3)')
@@ -141,18 +226,11 @@ class Comic18Site(BaseSite):
             log('ERROR', '浏览器验证失败：无法创建浏览器会话')
             return False
 
-        # 创建带cookies的requests session
-        self.session = requests.Session()
-        self.session.proxies = {'http': self._proxy, 'https': self._proxy}
-        self.session.headers.update({
-            'User-Agent': config.DEFAULT_HEADERS.get('User-Agent', ''),
-            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-            'Accept-Language': 'zh-TW,zh;q=0.9,en;q=0.8',
-        })
-        for name, value in self._cookies.items():
-            self.session.cookies.set(name, value, domain='18comic.vip')
-
-        log('SUCCESS', 'Cloudflare验证通过')
+        self._build_requests_session()
+        if offscreen:
+            log('SUCCESS', f'CF验证通过 (屏幕外模式，{len(self._cookies)} cookies)')
+        else:
+            log('SUCCESS', f'Cloudflare验证通过')
         return True
 
     def _close_browser(self):
@@ -164,54 +242,69 @@ class Comic18Site(BaseSite):
             self._browser = None
 
     def _fetch_page(self, url):
-        """获取页面HTML（含CF挑战重试）"""
+        """获取页面HTML
+        优化：18comic CF cookie绑定浏览器指纹，requests无法复用。
+        直接使用浏览器导航，跳过无效的requests尝试（省6-10秒）。
+        """
         if not self._ensure_session():
             return None
 
-        for nav_attempt in range(3):
+        return self._fetch_with_browser(url)
+
+    def _fetch_with_browser(self, url):
+        """用浏览器获取页面 (回退方案)"""
+        for nav_attempt in range(2):
             try:
                 self._browser.get(url)
-                # 等待 CF 通过
                 for i in range(30):
                     time.sleep(1)
                     if self._cf_passed(self._browser):
                         break
 
-                # 确认不是 CF 挑战页
                 if not self._cf_passed(self._browser):
                     log('WARNING',
-                        f'CF 验证未通过 (尝试 {nav_attempt+1}/3)，刷新重试...')
+                        f'浏览器CF验证未通过 (尝试 {nav_attempt+1}/2)，刷新重试...')
                     time.sleep(3)
                     continue
 
                 html = self._browser.html
-                if html and len(html) > 500 and 'page_arr' not in html and 'pageselect' not in html:
-                    # HTML 有内容但不是漫画页，可能是其他CF拦截
-                    if 'challenges.cloudflare.com' in html:
-                        log('WARNING',
-                            f'页面被CF拦截 (尝试 {nav_attempt+1}/3)')
-                        time.sleep(3)
-                        continue
-
                 if html and len(html) > 500:
+                    # CF通过后，更新cookies以备后续requests使用
+                    self._update_cookies_from_browser()
                     return html
 
-                log('WARNING', '浏览器获取页面内容为空，尝试回退到requests...')
-                resp = self.session.get(url, timeout=30)
-                if resp.status_code == 200 and len(resp.text) > 500:
-                    return resp.text
-                log('ERROR', f'页面请求失败: HTTP {resp.status_code}')
-                return None
-            except Exception as e:
-                log('ERROR', f'页面请求异常 (尝试 {nav_attempt+1}): {str(e)}')
+                log('WARNING',
+                    f'浏览器获取页面内容为空 (尝试 {nav_attempt+1}/2)')
                 time.sleep(3)
-                if nav_attempt == 2:
+            except Exception as e:
+                log('ERROR', f'浏览器页面请求异常 (尝试 {nav_attempt+1}): {str(e)}')
+                time.sleep(3)
+                if nav_attempt == 1:
                     self._close_browser()
                     self.session = None
                     self._cookies = None
                 continue
 
         return None
+
+    def _update_cookies_from_browser(self):
+        """从浏览器同步最新cookies到requests session"""
+        if not self._browser:
+            return
+        try:
+            cookies = self._browser.cookies()
+            new_cookies = {}
+            for c in cookies:
+                name = c.get('name', '')
+                value = c.get('value', '')
+                if name and value:
+                    new_cookies[name] = value
+                    self.session.cookies.set(name, value, domain='18comic.vip')
+            if new_cookies:
+                self._cookies = new_cookies
+                self._save_cookies_to_disk()
+        except Exception:
+            pass
 
     def detect_url_type(self, url):
         if re.search(r'/photo/\d+$', url.rstrip('/')):

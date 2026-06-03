@@ -41,7 +41,9 @@ PDF_QUALITY = 95
 
 # ---- 18comic 专用 ----
 CF_TIMEOUT = 60
-BROWSER_VISIBLE = True           # 可见模式更稳定过CF
+BROWSER_VISIBLE = False          # 默认隐藏窗口（屏幕外，可免CF headless检测）
+BROWSER_HEADLESS = False         # 无头模式: True=真正无头(可能被CF拦截), False=屏幕外模式
+COOKIE_PERSIST = True            # 持久化 Cookie（备份，CF实际绑定浏览器指纹）
 DESCRAMBLE_ENABLED = True
 
 # ---- CDN 备用域名 ----
@@ -150,6 +152,8 @@ def _load_option_yml():
     c18 = cfg.get('comic18', {}) or {}
     g['CF_TIMEOUT'] = c18.get('cf_timeout', g['CF_TIMEOUT'])
     g['BROWSER_VISIBLE'] = c18.get('browser_visible', g['BROWSER_VISIBLE'])
+    g['BROWSER_HEADLESS'] = c18.get('browser_headless', g['BROWSER_HEADLESS'])
+    g['COOKIE_PERSIST'] = c18.get('cookie_persist', g['COOKIE_PERSIST'])
     g['DESCRAMBLE_ENABLED'] = c18.get('descramble', g['DESCRAMBLE_ENABLED'])
 
     # 日志配置
