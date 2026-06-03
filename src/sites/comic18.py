@@ -40,18 +40,19 @@ class Comic18Site(BaseSite):
         self._proxy = self._detect_proxy()
 
     def _detect_proxy(self):
-        """自动检测本地代理"""
-        # 优先检测socks5代理（对18comic更稳定）
-        for port in [7890, 1080, 10809, 7891, 10810, 2080]:
+        """自动检测可访问18comic的本地代理"""
+        # 按优先级排序：已知好用的端口优先
+        for port in [7890, 7891, 10809, 1080, 10810, 2080]:
             for proto in ['socks5h', 'socks5', 'http']:
                 try:
                     s = requests.Session()
-                    s.proxies = {'http': f'{proto}://127.0.0.1:{port}',
-                                 'https': f'{proto}://127.0.0.1:{port}'}
-                    s.get('https://httpbin.org/ip', timeout=5)
-                    proxy = f'{proto}://127.0.0.1:{port}'
-                    log('INFO', f'检测到代理: {proxy}')
-                    return proxy
+                    proxy_url = f'{proto}://127.0.0.1:{port}'
+                    s.proxies = {'http': proxy_url, 'https': proxy_url}
+                    # 直接测试是否能访问目标网站
+                    resp = s.get(f'{self.BASE_URL}/', timeout=8)
+                    if resp.status_code == 200:
+                        log('INFO', f'检测到代理: {proxy_url}')
+                        return proxy_url
                 except Exception:
                     pass
         return None
