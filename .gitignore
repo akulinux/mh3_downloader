@@ -31,3 +31,4 @@ _backup/
 # 系统文件
 Thumbs.db
 .DS_Store
+.codebuddy/cookies_18comic.json
