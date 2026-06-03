@@ -15,13 +15,24 @@ output/
 temp/
 logs/
 
-# 临时测试脚本
+# 临时测试/分析脚本
 test_*.py
 debug_*.py
 analyze_*.py
-fetch_runtime.py
+fetch_*.py
+capture_*.py
+decode_*.py
+auto_detect_*.py
+verify_*.py
+extract_*.py
+extract_*.js
+find_*.py
 browser_test.py
 deep_analyze*.py
+_*.py
+
+# 临时数据文件
+temp_*
 
 # IDE
 .vscode/
