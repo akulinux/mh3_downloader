@@ -6,18 +6,25 @@
 - 单本下载：/photo/{album_id}
 - 整部下载：/album/{album_id}
 - 搜索下载：输入漫画名关键词搜索
+- 多线程并发下载图片
+- CDN 域名自动切换
+- 图片格式转换
 """
-
 
 import os
 import re
 import sys
 import time
+import shutil
+import zipfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from io import BytesIO
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..', '..'))
 
 import requests
 from bs4 import BeautifulSoup
+from PIL import Image
 
 from src.sites.base import BaseSite, register_site
 from src.utils import log, sanitize_filename, ensure_dir
@@ -33,6 +40,15 @@ class Comic18Site(BaseSite):
     BASE_URL = 'https://18comic.vip'
     CDN_BASE = 'https://cdn-msp3.18comic.vip'
 
+    # CDN 备用域名列表（按优先级）
+    CDN_FALLBACKS = [
+        "https://cdn-msp3.18comic.vip",
+        "https://cdn-msp2.18comic.vip",
+        "https://cdn-msp1.18comic.vip",
+        "https://cdn-msp4.18comic.vip",
+        "https://cdn-msp5.18comic.vip",
+    ]
+
     def __init__(self):
         self.session = None
         self._browser = None
@@ -41,16 +57,13 @@ class Comic18Site(BaseSite):
 
     def _detect_proxy(self):
         """自动检测可访问18comic的本地代理"""
-        # 按优先级排序：已知好用的端口优先
         for port in [7890, 7891, 10809, 1080, 10810, 2080]:
             for proto in ['socks5h', 'socks5', 'http']:
                 try:
                     s = requests.Session()
                     proxy_url = f'{proto}://127.0.0.1:{port}'
                     s.proxies = {'http': proxy_url, 'https': proxy_url}
-                    # 只测可达性，不要求200（CF可能返回403但代理本身正常）
                     resp = s.get(f'{self.BASE_URL}/', timeout=8)
-                    # 收到任何HTTP响应都说明代理可达
                     log('INFO', f'检测到代理: {proxy_url} (状态码:{resp.status_code})')
                     return proxy_url
                 except Exception:
@@ -74,24 +87,22 @@ class Comic18Site(BaseSite):
 
         log('INFO', '正在通过浏览器获取Cloudflare验证...')
         co = ChromiumOptions()
-        # DrissionPage需要http代理格式，socks5也支持
         dp_proxy = self._proxy
         if dp_proxy.startswith('socks5h://'):
             dp_proxy = dp_proxy.replace('socks5h://', 'socks5://')
         co.set_argument(f'--proxy-server={dp_proxy}')
-        co.headless(False)
+        co.headless(not config.BROWSER_VISIBLE)
 
         for cf_attempt in range(3):
             try:
                 page = ChromiumPage(co)
-                # 直接用目标 URL 触发 CF 验证（首页可能不触发）
                 page.get(f'{self.BASE_URL}/')
-                for i in range(30):
+                max_wait = config.CF_TIMEOUT // 2
+                for i in range(max_wait):
                     time.sleep(2)
                     if self._cf_passed(page):
                         break
 
-                # CF 通过后额外等待确保 cookie 写入
                 time.sleep(3)
 
                 cookies = page.cookies()
@@ -102,8 +113,6 @@ class Comic18Site(BaseSite):
                     if name and value:
                         cookie_dict[name] = value
 
-                # CF 验证通过的标志：页面正常加载 且 有任意有效 cookie
-                # 注意：被CF信任的IP不会触发challenge，因此不会下发cf_clearance cookie
                 if cookie_dict:
                     self._cookies = cookie_dict
                     self._browser = page
@@ -114,7 +123,7 @@ class Comic18Site(BaseSite):
                     log('WARNING', f'未获取到任何cookie (尝试 {cf_attempt+1}/3)')
                     try:
                         page.quit()
-                    except:
+                    except Exception:
                         pass
                     time.sleep(3)
                     continue
@@ -122,7 +131,7 @@ class Comic18Site(BaseSite):
             except Exception as e:
                 try:
                     page.quit()
-                except:
+                except Exception:
                     pass
                 log('WARNING', f'浏览器验证尝试 {cf_attempt+1} 失败: {str(e)}')
                 time.sleep(3)
@@ -132,7 +141,7 @@ class Comic18Site(BaseSite):
             log('ERROR', '浏览器验证失败：无法创建浏览器会话')
             return False
 
-        # 创建带cookies的requests session（用于图片下载）
+        # 创建带cookies的requests session
         self.session = requests.Session()
         self.session.proxies = {'http': self._proxy, 'https': self._proxy}
         self.session.headers.update({
@@ -147,46 +156,64 @@ class Comic18Site(BaseSite):
         return True
 
     def _close_browser(self):
-        """关闭浏览器实例"""
         if self._browser:
             try:
                 self._browser.quit()
-            except:
+            except Exception:
                 pass
             self._browser = None
 
     def _fetch_page(self, url):
-        """获取页面HTML - 使用浏览器以避免TLS指纹检测"""
+        """获取页面HTML（含CF挑战重试）"""
         if not self._ensure_session():
             return None
-        try:
-            # 使用浏览器直接导航到目标页面（已通过CF验证）
-            self._browser.get(url)
-            for i in range(20):
-                time.sleep(1)
-                if self._cf_passed(self._browser):
-                    break
 
-            html = self._browser.html
-            if html and len(html) > 500:
-                return html
+        for nav_attempt in range(3):
+            try:
+                self._browser.get(url)
+                # 等待 CF 通过
+                for i in range(30):
+                    time.sleep(1)
+                    if self._cf_passed(self._browser):
+                        break
 
-            log('WARNING', '浏览器获取页面内容为空，尝试回退到requests...')
-            resp = self.session.get(url, timeout=30)
-            if resp.status_code == 200:
-                return resp.text
-            log('ERROR', f'页面请求失败: HTTP {resp.status_code}')
-            return None
-        except Exception as e:
-            log('ERROR', f'页面请求异常: {str(e)}')
-            # 如果浏览器失败，尝试重置并重试
-            self._close_browser()
-            self.session = None
-            self._cookies = None
-            return None
+                # 确认不是 CF 挑战页
+                if not self._cf_passed(self._browser):
+                    log('WARNING',
+                        f'CF 验证未通过 (尝试 {nav_attempt+1}/3)，刷新重试...')
+                    time.sleep(3)
+                    continue
+
+                html = self._browser.html
+                if html and len(html) > 500 and 'page_arr' not in html and 'pageselect' not in html:
+                    # HTML 有内容但不是漫画页，可能是其他CF拦截
+                    if 'challenges.cloudflare.com' in html:
+                        log('WARNING',
+                            f'页面被CF拦截 (尝试 {nav_attempt+1}/3)')
+                        time.sleep(3)
+                        continue
+
+                if html and len(html) > 500:
+                    return html
+
+                log('WARNING', '浏览器获取页面内容为空，尝试回退到requests...')
+                resp = self.session.get(url, timeout=30)
+                if resp.status_code == 200 and len(resp.text) > 500:
+                    return resp.text
+                log('ERROR', f'页面请求失败: HTTP {resp.status_code}')
+                return None
+            except Exception as e:
+                log('ERROR', f'页面请求异常 (尝试 {nav_attempt+1}): {str(e)}')
+                time.sleep(3)
+                if nav_attempt == 2:
+                    self._close_browser()
+                    self.session = None
+                    self._cookies = None
+                continue
+
+        return None
 
     def detect_url_type(self, url):
-        """检测URL类型"""
         if re.search(r'/photo/\d+$', url.rstrip('/')):
             return 'chapter'
         elif re.search(r'/album/\d+', url):
@@ -194,10 +221,8 @@ class Comic18Site(BaseSite):
         return 'unknown'
 
     def download(self, url, output_dir=None):
-        """下载漫画"""
         output_dir = output_dir or config.OUTPUT_DIR
         ensure_dir(output_dir)
-
         try:
             url_type = self.detect_url_type(url)
             if url_type == 'catalog':
@@ -216,10 +241,8 @@ class Comic18Site(BaseSite):
     # ---- 搜索功能 ----
 
     def search(self, keyword, output_dir=None):
-        """按关键词搜索漫画并下载"""
         output_dir = output_dir or config.OUTPUT_DIR
         candidates = self.search_candidates(keyword)
-
         if not candidates:
             return {
                 'success': False, 'title': keyword, 'output_path': '',
@@ -227,7 +250,6 @@ class Comic18Site(BaseSite):
                 'message': f'未找到匹配 "{keyword}" 的漫画',
                 'found': False,
             }
-
         target = candidates[0]
         log('SUCCESS', f'找到漫画: {target["title"]} (共 {len(candidates)} 个匹配)')
         result = self.download(target['url'], output_dir)
@@ -235,8 +257,9 @@ class Comic18Site(BaseSite):
         return result
 
     def search_candidates(self, keyword):
-        """搜索漫画，返回按匹配优先级排序的候选列表"""
-        html = self._fetch_page(f'{self.BASE_URL}/search/photos?search_query={requests.utils.quote(keyword)}&main_tag=0')
+        html = self._fetch_page(
+            f'{self.BASE_URL}/search/photos?search_query={requests.utils.quote(keyword)}&main_tag=0'
+        )
         if not html:
             return []
 
@@ -256,7 +279,6 @@ class Comic18Site(BaseSite):
                 continue
             seen.add(album_id)
 
-            # 提取标题: 优先从href slug, 然后从文本, 然后从img alt
             title = a.get_text(strip=True).replace('\n', ' ').strip()
             if not title or len(title) <= 2:
                 img = a.find('img')
@@ -266,7 +288,6 @@ class Comic18Site(BaseSite):
                 slug_match = re.match(r'/album/\d+/([^/]+)', href)
                 if slug_match:
                     title = slug_match.group(1).replace('-', ' ')
-
             if not title or len(title) <= 2:
                 continue
 
@@ -305,9 +326,7 @@ class Comic18Site(BaseSite):
     # ---- 整部漫画下载 ----
 
     def _download_whole_manga(self, album_url, output_dir):
-        """下载整部漫画（从album页获取所有话）"""
         log('INFO', f'开始解析漫画系列: {album_url}')
-
         html = self._fetch_page(album_url)
         if not html:
             return {
@@ -317,15 +336,11 @@ class Comic18Site(BaseSite):
             }
 
         soup = BeautifulSoup(html, 'html.parser')
-
-        # 提取标题
         h1 = soup.find('h1')
         manga_title = h1.get_text(strip=True) if h1 else '未知漫画'
-        # 清理标题
         manga_title = re.sub(r'\s*[-|]\s*禁漫天堂.*$', '', manga_title).strip()
         log('SUCCESS', f'漫画: {manga_title}')
 
-        # 提取章节列表
         chapters = []
         seen = set()
         for a in soup.find_all('a', href=re.compile(r'/photo/\d+')):
@@ -339,7 +354,6 @@ class Comic18Site(BaseSite):
             seen.add(photo_id)
 
             ch_text = a.get_text(strip=True).replace('\n', ' ').strip()
-            # 过滤非章节链接
             if not ch_text or '開始' in ch_text or '阅读' in ch_text:
                 ch_text = f'第{photo_id}话'
 
@@ -353,12 +367,11 @@ class Comic18Site(BaseSite):
                 'message': '未找到章节列表',
             }
 
-        # 排序：按话数排序
         def sort_key(item):
             m = re.search(r'第(\d+)話', item[0])
             return int(m.group(1)) if m else 0
-        chapters.sort(key=sort_key)
 
+        chapters.sort(key=sort_key)
         log('INFO', f'共找到 {len(chapters)} 话')
 
         success_count = 0
@@ -387,10 +400,7 @@ class Comic18Site(BaseSite):
     # ---- 单话下载 ----
 
     def _download_single_chapter(self, photo_url, output_dir, manga_name=None):
-        """下载单话漫画"""
         log('INFO', f'开始解析: {photo_url}')
-
-        # 从URL提取album_id
         match = re.search(r'/photo/(\d+)', photo_url)
         if not match:
             return {
@@ -410,20 +420,18 @@ class Comic18Site(BaseSite):
 
         soup = BeautifulSoup(html, 'html.parser')
 
-        # 提取标题
         title_tag = soup.find('title')
         if title_tag:
             chapter_title = title_tag.get_text(strip=True)
             chapter_title = re.sub(r'\s*[-|]\s*禁漫天堂.*$', '', chapter_title).strip()
             chapter_title = re.sub(r'\s*H漫.*$', '', chapter_title).strip()
+            chapter_title = chapter_title.rstrip('|- ')  # 清除尾部残留分隔符
         else:
             chapter_title = f'photo_{album_id}'
 
-        # 提取漫画名
         if not manga_name:
             manga_name = self._extract_manga_name(soup, chapter_title)
 
-        # 提取页数
         page_select = soup.find('select', id='pageselect')
         if page_select:
             total_pages = len(page_select.find_all('option'))
@@ -446,43 +454,25 @@ class Comic18Site(BaseSite):
             manga_dir = output_dir
         ensure_dir(manga_dir)
 
-        # 检查PDF是否已存在
+        # 检查已存在
         safe_title = sanitize_filename(chapter_title)
-        pdf_path = os.path.join(manga_dir, f"{safe_title}.pdf")
-        if os.path.exists(pdf_path):
-            file_size = os.path.getsize(pdf_path)
-            return {
-                'success': True, 'title': chapter_title,
-                'output_path': pdf_path, 'page_count': 0,
-                'file_size': file_size, 'message': '已存在，跳过', 'skipped': True,
-            }
+        if config.SKIP_EXISTING:
+            existing = self._check_existing(manga_dir, safe_title)
+            if existing:
+                return existing
 
-        # 从HTML中提取 page_arr（图片顺序）和CDN域名
+        # 提取图片URL列表
         page_arr = self._extract_page_arr(html)
         cdn_base = self._extract_cdn_host(html)
+        image_urls = self._build_image_urls(page_arr, total_pages, album_id, cdn_base)
 
-        # 构建图片URL列表（按 page_arr 顺序，而非自然数字顺序）
-        image_urls = []
-        if page_arr and len(page_arr) == total_pages:
-            for fname in page_arr:
-                img_url = f'{cdn_base}/media/photos/{album_id}/{fname}'
-                image_urls.append(img_url)
-        else:
-            # page_arr 提取失败，回退到自然顺序
-            if page_arr:
-                log('WARNING', f'page_arr 数量({len(page_arr)})与总页数({total_pages})不匹配，使用自然顺序')
-            else:
-                log('WARNING', '未找到 page_arr，使用自然顺序')
-            for i in range(1, total_pages + 1):
-                img_url = f'{cdn_base}/media/photos/{album_id}/{i:05d}.webp'
-                image_urls.append(img_url)
-
-        # 下载图片（含descramble反扰乱）
+        # 下载图片（多线程 + descramble）
         temp_chapter_dir = os.path.join(config.TEMP_DIR, safe_title)
         ensure_dir(temp_chapter_dir)
 
         downloaded_paths = self._download_images(
-            image_urls, temp_chapter_dir, photo_url, album_id)
+            image_urls, temp_chapter_dir, photo_url, album_id
+        )
         if not downloaded_paths:
             return {
                 'success': False, 'title': chapter_title, 'output_path': '',
@@ -490,59 +480,134 @@ class Comic18Site(BaseSite):
                 'message': '图片下载失败',
             }
 
-        # 生成PDF
+        # 输出
         try:
-            from src.pdf_generator import PDFGenerator
-            pdf_gen = PDFGenerator(manga_dir)
-            pdf_filename = f"{safe_title}.pdf"
-            success = pdf_gen.create_pdf(downloaded_paths, pdf_filename)
-
-            if success:
-                pdf_path = os.path.join(manga_dir, pdf_filename)
-                file_size = os.path.getsize(pdf_path)
-                # 清理临时文件
-                self._cleanup_temp(temp_chapter_dir)
-                return {
-                    'success': True, 'title': chapter_title,
-                    'output_path': pdf_path, 'page_count': len(downloaded_paths),
-                    'file_size': file_size, 'message': f'PDF生成成功',
-                }
-            else:
-                return {
-                    'success': False, 'title': chapter_title, 'output_path': '',
-                    'page_count': 0, 'file_size': 0,
-                    'message': 'PDF生成失败',
-                }
+            result = self._generate_output(downloaded_paths, manga_dir, safe_title,
+                                           temp_chapter_dir)
+            return result
         except Exception as e:
-            log('ERROR', f'PDF生成异常: {str(e)}')
+            log('ERROR', f'输出生成异常: {str(e)}')
             return {
                 'success': False, 'title': chapter_title, 'output_path': '',
                 'page_count': 0, 'file_size': 0,
-                'message': f'PDF生成异常: {str(e)}',
+                'message': f'输出生成异常: {str(e)}',
             }
+
+    def _check_existing(self, manga_dir, safe_title):
+        """检查已存在的输出文件"""
+        for ext in ['.pdf', '.zip']:
+            path = os.path.join(manga_dir, f"{safe_title}{ext}")
+            if os.path.exists(path):
+                file_size = os.path.getsize(path)
+                log('INFO', f'文件已存在，跳过: {os.path.basename(path)}')
+                return {
+                    'success': True, 'title': safe_title,
+                    'output_path': path, 'page_count': 0,
+                    'file_size': file_size, 'message': '已存在，跳过', 'skipped': True,
+                }
+        return None
+
+    def _build_image_urls(self, page_arr, total_pages, album_id, cdn_base):
+        """构建图片URL列表"""
+        image_urls = []
+        if page_arr and len(page_arr) == total_pages:
+            for fname in page_arr:
+                image_urls.append(f'{cdn_base}/media/photos/{album_id}/{fname}')
+        else:
+            if page_arr:
+                log('WARNING',
+                    f'page_arr 数量({len(page_arr)})与总页数({total_pages})不匹配，使用自然顺序')
+            else:
+                log('WARNING', '未找到 page_arr，使用自然顺序')
+            for i in range(1, total_pages + 1):
+                image_urls.append(f'{cdn_base}/media/photos/{album_id}/{i:05d}.webp')
+        return image_urls
+
+    def _generate_output(self, image_paths, output_dir, safe_title, temp_dir):
+        """根据配置生成最终输出"""
+        output_format = config.OUTPUT_FORMAT
+        results = []
+
+        if output_format in ('pdf', 'both'):
+            try:
+                from src.pdf_generator import PDFGenerator
+                pdf_gen = PDFGenerator(output_dir)
+                pdf_filename = f"{safe_title}.pdf"
+                if pdf_gen.create_pdf(image_paths, pdf_filename):
+                    pdf_path = os.path.join(output_dir, pdf_filename)
+                    file_size = os.path.getsize(pdf_path)
+                    results.append(('PDF', pdf_path, file_size, len(image_paths)))
+            except Exception as e:
+                log('ERROR', f'PDF生成失败: {e}')
+
+        if output_format in ('zip', 'both'):
+            try:
+                zip_filename = f"{safe_title}.zip"
+                zip_path = os.path.join(output_dir, zip_filename)
+                with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zf:
+                    for img_path in image_paths:
+                        zf.write(img_path, os.path.basename(img_path))
+                file_size = os.path.getsize(zip_path)
+                results.append(('ZIP', zip_path, file_size, len(image_paths)))
+                log('SUCCESS', f'ZIP 打包成功: {zip_filename}')
+            except Exception as e:
+                log('ERROR', f'ZIP 打包失败: {e}')
+
+        # 清理临时文件
+        if not config.KEEP_IMAGES:
+            self._cleanup_temp(temp_dir)
+
+        if results:
+            # 返回第一个成功的结果作为主要结果
+            fmt, path, size, count = results[0]
+            return {
+                'success': True, 'title': safe_title,
+                'output_path': path, 'page_count': count,
+                'file_size': size, 'message': f'{fmt} 生成成功',
+            }
+        else:
+            # 无输出格式成功，但图片已下载，保留图片
+            return {
+                'success': True, 'title': safe_title,
+                'output_path': temp_dir, 'page_count': len(image_paths),
+                'file_size': 0, 'message': '图片已下载（输出格式生成失败，保留原始图片）',
+            }
+
+    # ---- Cloudflare 检测 ----
 
     @staticmethod
     def _cf_passed(page):
-        """检查Cloudflare验证是否已通过（同时检查标题和页面内容）"""
+        """检测 CF 是否通过"""
         title = page.title.lower() if page.title else ''
-        # 检查标题
-        for kw in ['just a moment', '请稍候', 'challenge', 'cf-', 'verifying']:
+        for kw in ['just a moment', '请稍候', 'challenge', 'cf-', 'verifying',
+                    'ddos', 'attention required', 'blocked']:
             if kw in title:
                 return False
-        # 检查页面正文文本（某些CF页面标题不变但内容显示验证中）
         try:
-            body_text = page.ele('tag:body').text[:200].lower() if page.ele('tag:body') else ''
-        except:
+            body_text = page.ele('tag:body').text[:300].lower() if page.ele('tag:body') else ''
+        except Exception:
             body_text = ''
-        for kw in ['安全验证', 'verifying', 'checking your browser', 'ddos', 'cf-browser-verify',
-                    '正在验证', '验证您是', '自动程序', '安全服务防护']:
+        for kw in ['安全验证', 'verifying', 'checking your browser', 'ddos',
+                    'cf-browser-verify', '正在验证', '验证您是', '自动程序',
+                    '安全服务防护', 'challenge-error-text', 'cf-challenge',
+                    'challenge-platform', '请稍候']:
             if kw in body_text:
+                return False
+        # 额外检查：页面HTML中是否有CF挑战脚本
+        try:
+            html_lower = page.html[:500].lower() if page.html else ''
+        except Exception:
+            html_lower = ''
+        for kw in ['challenges.cloudflare.com', 'cf-chl', '/cdn-cgi/challenge',
+                    'challenge-error-text']:
+            if kw in html_lower:
                 return False
         return True
 
+    # ---- HTML 解析 ----
+
     @staticmethod
     def _extract_page_arr(html):
-        """从HTML中提取 page_arr（图片文件名顺序列表）"""
         import json as _json
         m = re.search(r'var page_arr\s*=\s*(\[[^\]]+\]);', html)
         if not m:
@@ -554,29 +619,22 @@ class Comic18Site(BaseSite):
 
     @staticmethod
     def _extract_cdn_host(html):
-        """从HTML中提取CDN域名"""
-        # 优先从 cdnImgHost 提取
         m = re.search(r"cdnImgHost['\"]?\s*:\s*['\"]([^'\"]+)['\"]", html)
         if m:
             return m.group(1)
-        # 回退: 从 data-original 提取
         m = re.search(r'data-original="(https://[^"]+?/media/photos/\d+/\d+\.webp)"', html)
         if m:
             return re.match(r'(https://[^/]+)', m.group(1)).group(1)
-        # 最后回退到默认CDN
         return 'https://cdn-msp3.18comic.vip'
 
     @staticmethod
     def _extract_manga_name(soup, chapter_title):
-        """从页面提取漫画名"""
-        # 从标题中提取
         if '|' in chapter_title:
             parts = chapter_title.split('|')
             return parts[0].strip()
         if '-' in chapter_title and '第' not in chapter_title[:5]:
             parts = chapter_title.split('-')
             return parts[0].strip()
-        # 从h1获取
         h1 = soup.find('h1')
         if h1:
             name = h1.get_text(strip=True)
@@ -584,58 +642,53 @@ class Comic18Site(BaseSite):
             return name
         return None
 
-    # ---- 图片下载 ----
+    # ---- 多线程图片下载 ----
 
     def _download_images(self, image_urls, temp_dir, referer_url, album_id=None):
-        """下载所有图片并反扰乱"""
+        """多线程并发下载图片并反扰乱"""
         if not self._ensure_session():
             return []
 
-        downloaded = []
         total = len(image_urls)
-        failed_indices = []
+        downloaded = {}  # index -> path
+        failed_indices = set()
+        lock = __import__('threading').Lock()
 
+        # 先检查本地缓存
+        cached = {}
         for i, img_url in enumerate(image_urls, 1):
-            ext = '.webp'
-            img_path = os.path.join(temp_dir, f'{i:03d}{ext}')
-
+            img_path = os.path.join(temp_dir, f'{i:03d}.webp')
             if os.path.exists(img_path) and os.path.getsize(img_path) > 2000:
-                log('INFO', f'图片已存在 [{i}/{total}]')
-                downloaded.append(img_path)
-                continue
+                cached[i] = img_path
 
-            log('INFO', f'下载图片 [{i}/{total}] {img_url.rsplit("/",1)[-1]}')
+        if cached:
+            log('INFO', f'本地缓存命中 {len(cached)}/{total} 张图片')
+            downloaded.update(cached)
 
-            raw_data = None
-            for attempt in range(config.MAX_RETRIES + 2):  # 多试2次
-                try:
-                    headers = {
-                        'Referer': referer_url,
-                        'Accept': 'image/webp,image/*,*/*;q=0.8',
-                    }
-                    resp = self.session.get(img_url, headers=headers, timeout=config.REQUEST_TIMEOUT)
+        # 需要下载的
+        to_download = [(i, url) for i, url in enumerate(image_urls, 1) if i not in cached]
+        if not to_download:
+            return [downloaded[i] for i in sorted(downloaded.keys())]
 
-                    if resp.status_code == 200 and len(resp.content) > 2000:
-                        raw_data = resp.content
-                        break
-                    elif resp.status_code == 403:
-                        log('WARNING', f'403 被拒 [{img_url.rsplit("/",1)[-1]}] (尝试 {attempt+1})')
-                        time.sleep(config.RETRY_DELAY * (attempt + 2))
-                    else:
-                        log('WARNING', f'HTTP {resp.status_code} [{img_url.rsplit("/",1)[-1]}] (尝试 {attempt+1})')
-                        time.sleep(config.RETRY_DELAY)
-                except Exception as e:
-                    log('WARNING', f'下载失败 [{img_url.rsplit("/",1)[-1]}] (尝试 {attempt+1}): {str(e)}')
-                    time.sleep(config.RETRY_DELAY * (attempt + 1))
+        threads = max(1, min(config.DOWNLOAD_THREADS, len(to_download)))
+        log('INFO', f'多线程下载: {len(to_download)} 张 ({threads} 线程)')
+
+        def _download_one(idx, img_url):
+            """下载单张图片（含重试和CDN切换）"""
+            img_path = os.path.join(temp_dir, f'{idx:03d}.webp')
+
+            # 尝试下载（含CDN域名切换）
+            raw_data = self._download_with_fallback(img_url, referer_url, album_id)
 
             if raw_data is None:
-                log('ERROR', f'图片 {i} [{img_url.rsplit("/",1)[-1]}] 下载失败，跳过')
-                failed_indices.append(i)
-                continue
+                with lock:
+                    failed_indices.add(idx)
+                    log('ERROR', f'图片 [{idx}/{total}] 下载失败，跳过')
+                return None
 
-            # 反扰乱图片（18comic像素行乱序恢复）
-            if album_id:
-                filename = img_url.rsplit('/', 1)[-1]  # e.g. "00001.webp"
+            # 反扰乱
+            if album_id and config.DESCRAMBLE_ENABLED:
+                filename = img_url.rsplit('/', 1)[-1]
                 try:
                     from src.descramble import descramble_image
                     raw_data = descramble_image(raw_data, album_id, filename)
@@ -644,25 +697,115 @@ class Comic18Site(BaseSite):
                 except Exception as e:
                     log('WARNING', f'反扰乱失败 [{filename}]: {e}，保留乱序图片')
 
+            # 格式转换
+            if config.IMAGE_FORMAT != 'original':
+                raw_data = _convert_image_format(raw_data, config.IMAGE_FORMAT)
+
             with open(img_path, 'wb') as f:
                 f.write(raw_data)
-            downloaded.append(img_path)
 
-            # CDN 节流：每张图片之间小延迟，避免触发反爬
-            if i < total:
-                time.sleep(0.3)
+            with lock:
+                downloaded[idx] = img_path
+                log('INFO', f'下载 [{idx}/{total}] OK')
+
+            return img_path
+
+        with ThreadPoolExecutor(max_workers=threads) as executor:
+            futures = {
+                executor.submit(_download_one, idx, url): idx
+                for idx, url in to_download
+            }
+            for future in as_completed(futures):
+                try:
+                    future.result()
+                except Exception as e:
+                    idx = futures[future]
+                    log('ERROR', f'图片 [{idx}] 线程异常: {e}')
 
         if failed_indices:
-            log('WARNING', f'下载完成: {len(downloaded)}/{total}，缺失图片序号: {failed_indices}')
+            log('WARNING',
+                f'下载完成: {len(downloaded)}/{total}，缺失图片序号: {sorted(failed_indices)}')
 
-        return downloaded
+        return [downloaded[i] for i in sorted(downloaded.keys())]
+
+    def _download_with_fallback(self, img_url, referer_url, album_id=None):
+        """下载单张图片，失败时切换CDN域名"""
+
+        # 从URL提取路径部分
+        path_match = re.search(r'/media/photos/\d+/.+\.webp', img_url)
+        if not path_match:
+            path_part = img_url.split('/', 3)[-1] if '//' in img_url else img_url
+        else:
+            path_part = path_match.group(0)
+
+        # 尝试的CDN域名列表
+        current_cdn = re.match(r'(https://[^/]+)', img_url)
+        current_cdn = current_cdn.group(1) if current_cdn else ''
+        domains = [current_cdn] if current_cdn else []
+        if config.CDN_FALLBACK:
+            for d in self.CDN_FALLBACKS:
+                if d != current_cdn:
+                    domains.append(d)
+
+        last_error = None
+        for cdn in domains:
+            url = f'{cdn}{path_part}' if path_part.startswith('/') else f'{cdn}/{path_part}'
+            raw_data = self._download_single_image(url, referer_url)
+            if raw_data is not None:
+                if cdn != current_cdn:
+                    log('INFO', f'CDN 切换成功: {cdn}')
+                return raw_data
+
+        # 全部失败
+        if last_error:
+            log('ERROR', f'所有CDN尝试均失败: {last_error}')
+        return None
+
+    def _download_single_image(self, img_url, referer_url):
+        """下载单张图片数据（含重试）"""
+        filename = img_url.rsplit('/', 1)[-1]
+        for attempt in range(config.MAX_RETRIES + 2):
+            try:
+                headers = {
+                    'Referer': referer_url,
+                    'Accept': 'image/webp,image/*,*/*;q=0.8',
+                }
+                resp = self.session.get(img_url, headers=headers,
+                                        timeout=config.REQUEST_TIMEOUT)
+                if resp.status_code == 200 and len(resp.content) > 2000:
+                    return resp.content
+                elif resp.status_code == 403:
+                    log('WARNING', f'403 [{filename}] (尝试 {attempt+1})')
+                    time.sleep(config.RETRY_DELAY * (attempt + 2))
+                else:
+                    log('WARNING', f'HTTP {resp.status_code} [{filename}] (尝试 {attempt+1})')
+                    time.sleep(config.RETRY_DELAY)
+            except Exception as e:
+                log('WARNING', f'下载失败 [{filename}] (尝试 {attempt+1}): {e}')
+                time.sleep(config.RETRY_DELAY * (attempt + 1))
+        return None
 
     @staticmethod
     def _cleanup_temp(temp_dir):
-        """清理临时目录"""
-        import shutil
         try:
             if os.path.exists(temp_dir):
                 shutil.rmtree(temp_dir)
         except Exception as e:
             log('WARNING', f'清理临时文件失败: {str(e)}')
+
+
+def _convert_image_format(image_data: bytes, fmt: str) -> bytes:
+    """转换图片格式"""
+    if fmt not in ('jpg', 'jpeg', 'png', 'webp'):
+        return image_data
+    try:
+        img = Image.open(BytesIO(image_data))
+        if img.mode in ('RGBA', 'P') and fmt in ('jpg', 'jpeg'):
+            img = img.convert('RGB')
+        output = BytesIO()
+        save_fmt = 'JPEG' if fmt in ('jpg', 'jpeg') else fmt.upper()
+        img.save(output, format=save_fmt, quality=95)
+        return output.getvalue()
+    except Exception as e:
+        log('WARNING', f'图片格式转换失败: {e}')
+        return image_data

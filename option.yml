@@ -1,0 +1,72 @@
+# ============================================================
+# 漫画下载器 - 配置文件 (option.yml)
+# 此文件可覆盖 config.py 中的默认值
+# ============================================================
+
+# ---- 目录配置 ----
+directories:
+  # temp_dir: ./temp        # 临时文件目录
+  # output_dir: ./output    # 输出目录
+  # logs_dir: ./logs        # 日志目录
+
+# ---- 下载配置 ----
+download:
+  # 并发线程数（图片并行下载），1=串行，推荐 4-8
+  threads: 4
+
+  # 请求配置
+  request:
+    timeout: 30          # 请求超时(秒)
+    delay: 1             # 章节间延迟(秒)
+    image_delay: 0.1     # 图片间延迟(秒)，多线程时越小越好
+
+  # 重试配置
+  retry:
+    max_retries: 3       # 最大重试次数
+    delay: 2             # 重试延迟(秒)
+
+  # CDN 域名自动切换（下载失败时尝试备用域名）
+  cdn_fallback: true
+
+  # 跳过已存在文件（PDF级别）
+  skip_existing: true
+
+# ---- 输出格式 ----
+output:
+  # 输出格式: pdf | zip | both
+  format: pdf
+
+  # 是否保留原始图片文件（不删除临时目录）
+  keep_images: false
+
+  # PDF 配置
+  pdf:
+    dpi: 200
+    quality: 95
+
+  # 图片格式转换: original | jpg | png | webp
+  # original = 保持原格式
+  image_format: original
+
+# ---- 18comic 专用 ----
+comic18:
+  # Cloudflare 验证最大等待时间(秒)
+  cf_timeout: 60
+
+  # 浏览器是否可见（true=可见更稳定过CF，false=无头省资源但可能被拦截）
+  browser_visible: true
+
+  # 反扰乱：是否启用 descramble
+  descramble: true
+
+# ---- 代理配置 ----
+# proxy:
+#   # 手动指定代理（留空则自动检测）
+#   url: ""
+#   # 自动检测端口列表
+#   auto_detect_ports: [7890, 7891, 10809, 1080, 10810, 2080]
+
+# ---- 日志配置 ----
+logging:
+  level: INFO           # DEBUG | INFO | WARNING | ERROR | SUCCESS
+  # file: ./logs/download.log   # 日志文件（留空则仅控制台输出）
