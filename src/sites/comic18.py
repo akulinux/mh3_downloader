@@ -8,7 +8,7 @@
 - 搜索下载：输入漫画名关键词搜索
 """
 
-import base64
+
 import os
 import re
 import sys
@@ -460,14 +460,8 @@ class Comic18Site(BaseSite):
         temp_chapter_dir = os.path.join(config.TEMP_DIR, safe_title)
         ensure_dir(temp_chapter_dir)
 
-        # 可选：使用浏览器直接捕获 canvas（绕过 descramble 公式问题）
-        use_browser_capture = getattr(config, 'USE_BROWSER_CAPTURE_18COMIC', False)
-        if use_browser_capture and self._browser:
-            downloaded_paths = self._capture_images_from_browser(
-                image_urls, temp_chapter_dir, photo_url, album_id, total_pages)
-        else:
-            downloaded_paths = self._download_images(
-                image_urls, temp_chapter_dir, photo_url, album_id)
+        downloaded_paths = self._download_images(
+            image_urls, temp_chapter_dir, photo_url, album_id)
         if not downloaded_paths:
             return {
                 'success': False, 'title': chapter_title, 'output_path': '',
@@ -578,6 +572,7 @@ class Comic18Site(BaseSite):
 
         downloaded = []
         total = len(image_urls)
+        failed_indices = []
 
         for i, img_url in enumerate(image_urls, 1):
             ext = '.webp'
@@ -588,10 +583,10 @@ class Comic18Site(BaseSite):
                 downloaded.append(img_path)
                 continue
 
-            log('INFO', f'下载图片 [{i}/{total}]')
+            log('INFO', f'下载图片 [{i}/{total}] {img_url.rsplit("/",1)[-1]}')
 
             raw_data = None
-            for attempt in range(config.MAX_RETRIES):
+            for attempt in range(config.MAX_RETRIES + 2):  # 多试2次
                 try:
                     headers = {
                         'Referer': referer_url,
@@ -603,22 +598,22 @@ class Comic18Site(BaseSite):
                         raw_data = resp.content
                         break
                     elif resp.status_code == 403:
-                        log('WARNING', f'403 被拒，可能需要重新验证 (尝试 {attempt+1})')
-                        time.sleep(config.RETRY_DELAY * (attempt + 1))
+                        log('WARNING', f'403 被拒 [{img_url.rsplit("/",1)[-1]}] (尝试 {attempt+1})')
+                        time.sleep(config.RETRY_DELAY * (attempt + 2))
                     else:
-                        log('WARNING', f'HTTP {resp.status_code} (尝试 {attempt+1})')
+                        log('WARNING', f'HTTP {resp.status_code} [{img_url.rsplit("/",1)[-1]}] (尝试 {attempt+1})')
                         time.sleep(config.RETRY_DELAY)
                 except Exception as e:
-                    log('WARNING', f'下载失败 (尝试 {attempt+1}): {str(e)}')
+                    log('WARNING', f'下载失败 [{img_url.rsplit("/",1)[-1]}] (尝试 {attempt+1}): {str(e)}')
                     time.sleep(config.RETRY_DELAY * (attempt + 1))
 
             if raw_data is None:
-                log('ERROR', f'图片 {i} 下载失败，跳过')
+                log('ERROR', f'图片 {i} [{img_url.rsplit("/",1)[-1]}] 下载失败，跳过')
+                failed_indices.append(i)
                 continue
 
             # 反扰乱图片（18comic像素行乱序恢复）
             if album_id:
-                # 从URL提取原始文件名
                 filename = img_url.rsplit('/', 1)[-1]  # e.g. "00001.webp"
                 try:
                     from src.descramble import descramble_image
@@ -632,148 +627,14 @@ class Comic18Site(BaseSite):
                 f.write(raw_data)
             downloaded.append(img_path)
 
-        return downloaded
+            # CDN 节流：每张图片之间小延迟，避免触发反爬
+            if i < total:
+                time.sleep(0.3)
 
-    def _capture_images_from_browser(self, image_urls, temp_dir, photo_url,
-                                     album_id, total_pages):
-        """通过浏览器页面捕获 canvas 渲染后的正确图片（绕过 descramble 公式）"""
-        downloaded = []
-        total = len(image_urls)
-        log('INFO', f'浏览器捕获模式: 共 {total} 张图片')
-
-        if not self._browser:
-            log('ERROR', '浏览器实例不可用，回退到下载+descramble模式')
-            return self._download_images(image_urls, temp_dir, photo_url, album_id)
-
-        browser = self._browser
-
-        # 确保浏览器在章节页面上
-        if photo_url not in (browser.url or ''):
-            browser.get(photo_url)
-            time.sleep(3)
-
-        # 等待所有图片加载并descramble
-        log('INFO', '等待图片加载和反扰乱...')
-        max_wait = min(30 + total * 2, 120)  # 最多等2分钟
-        waited = 0
-        last_ready = 0
-
-        while waited < max_wait:
-            time.sleep(2)
-            waited += 2
-            try:
-                js_check = """
-                var imgs = document.querySelectorAll('img[id*="album_photo"]');
-                var ready = 0;
-                for (var i = 0; i < imgs.length; i++) {
-                    var canvas = imgs[i].nextElementSibling;
-                    if (canvas && canvas.tagName === 'CANVAS' && canvas.width > 0) {
-                        ready++;
-                    }
-                }
-                return JSON.stringify({ready: ready, total: imgs.length});
-                """
-                result = browser.run_js(js_check)
-                import json as _json
-                info = _json.loads(result)
-                ready = info.get('ready', 0)
-                img_count = info.get('total', 0)
-
-                if ready == last_ready and ready >= img_count and img_count > 0:
-                    log('SUCCESS', f'全部 {ready}/{img_count} 张图片已descramble')
-                    break
-                if ready != last_ready:
-                    log('INFO', f'已descramble: {ready}/{img_count} (等待中...)')
-                last_ready = ready
-            except Exception as e:
-                log('WARNING', f'检查状态失败: {e}')
-
-        # 滚动页面以触发懒加载
-        try:
-            browser.run_js('window.scrollTo(0, document.body.scrollHeight);')
-            time.sleep(2)
-            browser.run_js('window.scrollTo(0, 0);')
-            time.sleep(1)
-        except:
-            pass
-
-        # 捕获所有 canvas
-        log('INFO', '开始捕获 canvas 数据...')
-        for i, img_url in enumerate(image_urls):
-            ext = '.webp'
-            img_path = os.path.join(temp_dir, f'{i+1:03d}{ext}')
-
-            if os.path.exists(img_path) and os.path.getsize(img_path) > 2000:
-                log('INFO', f'图片已存在 [{i+1}/{total}]')
-                downloaded.append(img_path)
-                continue
-
-            log('INFO', f'捕获图片 [{i+1}/{total}]')
-
-            try:
-                js_capture = f"""
-                var imgs = document.querySelectorAll('img[id*="album_photo"]');
-                if (imgs.length > {i}) {{
-                    var img = imgs[{i}];
-                    var canvas = img.nextElementSibling;
-                    if (canvas && canvas.tagName === 'CANVAS' && canvas.width > 0) {{
-                        return canvas.toDataURL('image/webp', 0.92);
-                    }}
-                }}
-                return null;
-                """
-                b64_data = browser.run_js(js_capture)
-
-                if b64_data and b64_data.startswith('data:'):
-                    raw_data = base64.b64decode(b64_data.split(',', 1)[1])
-                    if len(raw_data) > 2000:
-                        with open(img_path, 'wb') as f:
-                            f.write(raw_data)
-                        downloaded.append(img_path)
-                        log('SUCCESS', f'捕获成功 [{i+1}/{total}] ({len(raw_data)} bytes)')
-                    else:
-                        log('WARNING', f'数据太小 [{i+1}]: {len(raw_data)}B，尝试直接下载')
-                        # 回退：直接下载原图 + descramble
-                        raw_data = self._download_single_image(img_url, photo_url)
-                        if raw_data:
-                            from src.descramble import descramble_image
-                            filename = img_url.rsplit('/', 1)[-1]
-                            raw_data = descramble_image(raw_data, album_id, filename)
-                            with open(img_path, 'wb') as f:
-                                f.write(raw_data)
-                            downloaded.append(img_path)
-                else:
-                    log('WARNING', f'canvas 不可用 [{i+1}]，尝试直接下载')
-                    raw_data = self._download_single_image(img_url, photo_url)
-                    if raw_data:
-                        from src.descramble import descramble_image
-                        filename = img_url.rsplit('/', 1)[-1]
-                        raw_data = descramble_image(raw_data, album_id, filename)
-                        with open(img_path, 'wb') as f:
-                            f.write(raw_data)
-                        downloaded.append(img_path)
-
-            except Exception as e:
-                log('WARNING', f'捕获失败 [{i+1}]: {e}')
+        if failed_indices:
+            log('WARNING', f'下载完成: {len(downloaded)}/{total}，缺失图片序号: {failed_indices}')
 
         return downloaded
-
-    def _download_single_image(self, img_url, referer_url):
-        """下载单张图片（用于浏览器捕获回退）"""
-        for attempt in range(config.MAX_RETRIES):
-            try:
-                headers = {
-                    'Referer': referer_url,
-                    'Accept': 'image/webp,image/*,*/*;q=0.8',
-                }
-                resp = self.session.get(img_url, headers=headers,
-                                        timeout=config.REQUEST_TIMEOUT)
-                if resp.status_code == 200 and len(resp.content) > 2000:
-                    return resp.content
-            except Exception:
-                pass
-            time.sleep(config.RETRY_DELAY * (attempt + 1))
-        return None
 
     @staticmethod
     def _cleanup_temp(temp_dir):
