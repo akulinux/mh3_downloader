@@ -101,19 +101,22 @@ class Comic18Site(BaseSite):
                     if name and value:
                         cookie_dict[name] = value
 
-                if not cookie_dict.get('cf_clearance'):
-                    log('WARNING', f'未获取到 cf_clearance cookie (尝试 {cf_attempt+1}/3)')
+                # CF 验证通过的标志：页面正常加载 且 有任意有效 cookie
+                # 注意：被CF信任的IP不会触发challenge，因此不会下发cf_clearance cookie
+                if cookie_dict:
+                    self._cookies = cookie_dict
+                    self._browser = page
+                    if not cookie_dict.get('cf_clearance'):
+                        log('INFO', '代理IP已被CF信任，未触发challenge（无需cf_clearance）')
+                    break
+                else:
+                    log('WARNING', f'未获取到任何cookie (尝试 {cf_attempt+1}/3)')
                     try:
                         page.quit()
                     except:
                         pass
                     time.sleep(3)
                     continue
-
-                self._cookies = cookie_dict
-                # 保留浏览器实例用于后续页面请求（避免TLS指纹检测）
-                self._browser = page
-                break
 
             except Exception as e:
                 try:
@@ -125,7 +128,7 @@ class Comic18Site(BaseSite):
                 continue
 
         if not self._browser or not self._cookies:
-            log('ERROR', '浏览器验证失败：3次尝试均未获取有效cookie')
+            log('ERROR', '浏览器验证失败：无法创建浏览器会话')
             return False
 
         # 创建带cookies的requests session（用于图片下载）
