@@ -48,11 +48,11 @@ class Comic18Site(BaseSite):
                     s = requests.Session()
                     proxy_url = f'{proto}://127.0.0.1:{port}'
                     s.proxies = {'http': proxy_url, 'https': proxy_url}
-                    # 直接测试是否能访问目标网站
+                    # 只测可达性，不要求200（CF可能返回403但代理本身正常）
                     resp = s.get(f'{self.BASE_URL}/', timeout=8)
-                    if resp.status_code == 200:
-                        log('INFO', f'检测到代理: {proxy_url}')
-                        return proxy_url
+                    # 收到任何HTTP响应都说明代理可达
+                    log('INFO', f'检测到代理: {proxy_url} (状态码:{resp.status_code})')
+                    return proxy_url
                 except Exception:
                     pass
         return None
