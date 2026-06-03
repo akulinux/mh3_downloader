@@ -80,35 +80,52 @@ class Comic18Site(BaseSite):
         co.set_argument(f'--proxy-server={dp_proxy}')
         co.headless(False)
 
-        try:
-            page = ChromiumPage(co)
-            page.get(f'{self.BASE_URL}/')
-            for i in range(20):
-                time.sleep(2)
-                if self._cf_passed(page):
-                    break
-
-            cookies = page.cookies()
-            cookie_dict = {}
-            for c in cookies:
-                name = c.get('name', '')
-                value = c.get('value', '')
-                if name and value:
-                    cookie_dict[name] = value
-
-            if not cookie_dict.get('cf_clearance'):
-                log('WARNING', '未获取到 cf_clearance cookie')
-
-            self._cookies = cookie_dict
-            # 保留浏览器实例用于后续页面请求（避免TLS指纹检测）
-            self._browser = page
-
-        except Exception as e:
+        for cf_attempt in range(3):
             try:
-                page.quit()
-            except:
-                pass
-            log('ERROR', f'浏览器验证失败: {str(e)}')
+                page = ChromiumPage(co)
+                # 直接用目标 URL 触发 CF 验证（首页可能不触发）
+                page.get(f'{self.BASE_URL}/')
+                for i in range(30):
+                    time.sleep(2)
+                    if self._cf_passed(page):
+                        break
+
+                # CF 通过后额外等待确保 cookie 写入
+                time.sleep(3)
+
+                cookies = page.cookies()
+                cookie_dict = {}
+                for c in cookies:
+                    name = c.get('name', '')
+                    value = c.get('value', '')
+                    if name and value:
+                        cookie_dict[name] = value
+
+                if not cookie_dict.get('cf_clearance'):
+                    log('WARNING', f'未获取到 cf_clearance cookie (尝试 {cf_attempt+1}/3)')
+                    try:
+                        page.quit()
+                    except:
+                        pass
+                    time.sleep(3)
+                    continue
+
+                self._cookies = cookie_dict
+                # 保留浏览器实例用于后续页面请求（避免TLS指纹检测）
+                self._browser = page
+                break
+
+            except Exception as e:
+                try:
+                    page.quit()
+                except:
+                    pass
+                log('WARNING', f'浏览器验证尝试 {cf_attempt+1} 失败: {str(e)}')
+                time.sleep(3)
+                continue
+
+        if not self._browser or not self._cookies:
+            log('ERROR', '浏览器验证失败：3次尝试均未获取有效cookie')
             return False
 
         # 创建带cookies的requests session（用于图片下载）
