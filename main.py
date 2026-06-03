@@ -35,10 +35,11 @@ def search_all_sites(keyword):
     """在所有支持搜索的站点中搜索漫画，收集候选列表让用户选择"""
     from src.sites.dzmanga import DzMangaSite
     from src.sites.wujinhtbk import WuJinSite
+    from src.sites.comic18 import Comic18Site
 
     # 收集所有候选
     candidates = []  # [(site, catalog_url, title, match_type, site_name)]
-    for site_cls in [DzMangaSite, WuJinSite]:
+    for site_cls in [DzMangaSite, WuJinSite, Comic18Site]:
         try:
             site = site_cls()
             log('INFO', f'在 {site_cls.__name__} 中搜索 "{keyword}"...')

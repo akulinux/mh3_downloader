@@ -56,3 +56,8 @@ SUPPORTED_IMAGE_FORMATS = ['.jpg', '.jpeg', '.png', '.webp', '.gif']
 # PDF配置
 PDF_DPI = 200
 PDF_QUALITY = 95
+
+# 18comic 浏览器捕获模式（绕过 descramble 公式逆向工程）
+# True: 用浏览器加载页面等 JS 自动 descramble 后从 canvas 捕获正确图片
+# False: 用 requests 下载原图 + Python descramble 公式
+USE_BROWSER_CAPTURE_18COMIC = True
